@@ -1,0 +1,1071 @@
+#!/usr/bin/env python3
+"""Portable project runner for the bit CLI."""
+import base64
+import copy
+import json
+import ntpath
+import os
+import shutil
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE = ROOT / ".cache"
+PROJECTS = CACHE / "projects.json"
+HISTORY = CACHE / "history.log"
+SCENARIOS = CACHE / "scenarios.json"
+UPDATE_STATE = CACHE / "update_check.json"
+REPO_URL = "https://github.com/Kblv37/bit.git"
+RELEASES_API = "https://api.github.com/repos/Kblv37/bit/releases/latest"
+TAGS_API = "https://api.github.com/repos/Kblv37/bit/tags"
+VERSION = "1.0.0"
+
+
+def print_help():
+    print(f"bit {VERSION} - Fast project navigation and command runner")
+    print("""
+USAGE
+  bit <command> [arguments]
+  bit <project>
+  bit <project> <cmd...>
+
+PROJECT NAVIGATION & EXECUTION
+  reg <name> [path]       Register a project directory
+  list [--json]           List registered projects
+  mv <old> <new>          Rename a project alias
+  rm <name>               Remove a project alias
+  <project>               Change to a registered project directory
+  <project> d|cd           Change directory (explicit form)
+  <project> <cmd...>      Run a command in a project's directory
+  rerun | last            Re-run the latest command from history
+  open <project> [--code] Open in Windows Explorer or VS Code (WSL)
+  history                 Show recent command history
+
+MULTI-TAB WORKSPACE SCENARIOS
+  scenario create <name> [--template]
+  scenario list
+  scenario show <name>
+  scenario edit <name>
+  scenario run <name> [--dry-run]
+  scenario link <name> [--out <dir>]
+  scenario clone <source> <target>
+  scenario rm <name>
+
+SCENARIO TAB MANAGEMENT
+  scenario tab add <name> [options]
+  scenario tab set <name> <index> [options]
+  scenario tab rm <name> <index>
+  scenario tab mv <name> <from> <to>
+  Run 'bit scenario tab help' for tab options.
+
+GENERAL
+  help                    Show this help (also --help, -h)
+  version                 Show the version (also --version, -v)
+  update | upgrade        Update bit from its GitHub repository
+  uninstall [--purge] [--yes]
+                          Remove the Bash and Windows integrations
+
+Run 'bit scenario help' for scenario commands.
+""".strip())
+
+
+def print_scenario_help():
+    print("""SCENARIOS
+  scenario create <name> [--template]  Create with a wizard or JSON template
+  scenario list                        List scenarios and tab counts
+  scenario show <name>                 Show tabs and numbered commands
+  scenario edit <name>                 Open the interactive tab menu
+  scenario run <name> [--dry-run]      Launch or preview Windows Terminal tabs
+  scenario link <name> [--out <dir>]   Create a Windows Desktop .lnk shortcut
+  scenario clone <source> <target>     Copy a scenario
+  scenario rm <name>                   Remove a scenario
+  scenario tab ...                     Manage individual tabs
+
+Help: bit scenario tab help""")
+
+
+def print_scenario_tab_help():
+    print("""SCENARIO TAB MANAGEMENT
+  scenario tab add <scenario> [options]
+    --title <str> --project <key_or_dir> --cmd <str>...
+    --keep-open <true|false> --index <1-based>
+    If --cmd is omitted, enter commands line by line; an empty line finishes.
+  scenario tab set <scenario> <index> [options]
+    --title <str> --project <key_or_dir> --cmd <str>...
+    --keep-open <true|false>
+  scenario tab rm <scenario> <index>
+  scenario tab mv <scenario> <from_index> <to_index>
+
+Repeat --cmd to set multiple commands. Help: bit scenario help""")
+
+
+def version_tuple(value):
+    value = str(value).strip().lstrip("vV")
+    return tuple(int(part) for part in value.split("."))
+
+
+def fetch_latest_version():
+    for url in (RELEASES_API, TAGS_API):
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "bit-cli"})
+            with urllib.request.urlopen(request, timeout=3) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            tag = data.get("tag_name") if isinstance(data, dict) else (data[0].get("name") if data else None)
+            if tag and version_tuple(tag):
+                return str(tag).lstrip("vV")
+        except Exception:
+            continue
+    return None
+
+
+def write_update_state(latest):
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        UPDATE_STATE.write_text(json.dumps({"checked_at": int(time.time()),
+                                            "latest_version": latest}) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def background_update_check():
+    latest = fetch_latest_version()
+    if latest:
+        write_update_state(latest)
+
+
+def notify_update():
+    state = {}
+    try:
+        state = json.loads(UPDATE_STATE.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, json.JSONDecodeError):
+        pass
+    latest = state.get("latest_version")
+    try:
+        if latest and version_tuple(latest) > version_tuple(VERSION):
+            print(f"[bit] Update available: {VERSION} -> {latest}. Run 'bit update' to upgrade.", file=sys.stderr)
+    except (TypeError, ValueError):
+        pass
+    try:
+        checked_at = float(state.get("checked_at", 0))
+        if time.time() - checked_at >= 86400:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "__update_check__"],
+                             start_new_session=True, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def update_command():
+    latest = fetch_latest_version()
+    if latest:
+        write_update_state(latest)
+    git_dir = ROOT / ".git"
+    if not git_dir.exists():
+        print(f"This installation is not a Git clone. Upgrade manually: clone {REPO_URL} or download the latest release, then run ./install.sh.", file=sys.stderr)
+        return 1
+    result = subprocess.run(["git", "-C", str(ROOT), "pull", "--ff-only"])
+    if result.returncode:
+        return result.returncode
+    subprocess.run([str(ROOT / "install.sh")])
+    print(f"bit {VERSION}")
+    return 0
+
+
+def load_projects():
+    try:
+        data = json.loads(PROJECTS.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, OSError) as exc:
+        print(f"bit: could not read project registry: {exc}", file=sys.stderr)
+        return None
+
+
+def complete(args):
+    """Print completion candidates for the Bash integration."""
+    projects = load_projects()
+    if projects is None:
+        return 0
+    commands = ["reg", "rm", "mv", "list", "history", "rerun", "last", "open", "update", "upgrade", "uninstall",
+                "scenario", "help", "version", "-h", "--help", "-v", "--version"]
+    words = args[1:]
+    current = words[-1] if words else ""
+    prior = words[:-1]
+    candidates = []
+    if not prior:
+        candidates = commands + sorted(projects)
+    elif prior[0] in ("rm", "mv", "open"):
+        if prior[0] == "mv" and len(prior) >= 2:
+            candidates = []
+        elif len(prior) == 1:
+            candidates = sorted(projects)
+    elif prior[0] == "scenario":
+        scenario_commands = ["create", "edit", "list", "show", "run", "link", "rm", "clone", "tab", "help", "--help", "-h"]
+        if len(prior) == 1:
+            candidates = scenario_commands
+        elif len(prior) == 2 and prior[1] == "tab":
+            candidates = ["add", "set", "rm", "mv", "help", "--help", "-h"]
+        elif len(prior) == 2 and prior[1] in ("edit", "show", "run", "link", "rm", "clone"):
+            try:
+                data = json.loads((CACHE / "scenarios.json").read_text(encoding="utf-8"))
+                scenarios = data if isinstance(data, dict) else {}
+                candidates = sorted(scenarios)
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                candidates = []
+        elif len(prior) == 3 and prior[1] == "clone":
+            try:
+                data = json.loads((CACHE / "scenarios.json").read_text(encoding="utf-8"))
+                scenarios = data if isinstance(data, dict) else {}
+                candidates = sorted(scenarios)
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                candidates = []
+        elif len(prior) == 3 and prior[1] == "tab" and prior[2] in ("add", "set", "rm", "mv"):
+            try:
+                data = json.loads((CACHE / "scenarios.json").read_text(encoding="utf-8"))
+                scenarios = data if isinstance(data, dict) else {}
+                candidates = sorted(scenarios)
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                candidates = []
+        elif len(prior) == 4 and prior[1] == "tab" and prior[2] in ("set", "rm", "mv"):
+            try:
+                data = json.loads((CACHE / "scenarios.json").read_text(encoding="utf-8"))
+                tabs = data.get(prior[3], {}).get("tabs", [])
+                candidates = [str(index) for index in range(1, len(tabs) + 1)]
+                if prior[2] == "set":
+                    candidates += ["--title", "--project", "--cmd", "--keep-open"]
+            except (FileNotFoundError, json.JSONDecodeError, OSError, AttributeError):
+                candidates = []
+        elif len(prior) == 4 and prior[1] == "tab" and prior[2] == "add":
+            candidates = ["--title", "--project", "--cmd", "--keep-open", "--index"]
+        elif len(prior) == 5 and prior[1:3] == ["tab", "mv"]:
+            try:
+                data = json.loads((CACHE / "scenarios.json").read_text(encoding="utf-8"))
+                tabs = data.get(prior[3], {}).get("tabs", [])
+                candidates = [str(index) for index in range(1, len(tabs) + 1)]
+            except (FileNotFoundError, json.JSONDecodeError, OSError, AttributeError):
+                candidates = []
+        elif len(prior) >= 5 and prior[1:3] == ["tab", "set"]:
+            candidates = ["--title", "--project", "--cmd", "--keep-open"]
+    for candidate in candidates:
+        if candidate.startswith(current):
+            print(candidate)
+    return 0
+
+
+def load_scenarios():
+    try:
+        data = json.loads(SCENARIOS.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, OSError) as exc:
+        print(f"bit: could not read scenarios: {exc}", file=sys.stderr)
+        return None
+    if not isinstance(data, dict):
+        print("bit: scenarios file must contain a JSON object", file=sys.stderr)
+        return None
+    try:
+        return {name: validate_scenario(name, scenario) for name, scenario in data.items()}
+    except ValueError as exc:
+        print(f"bit: invalid scenario data: {exc}", file=sys.stderr)
+        return None
+
+
+def save_scenarios(scenarios):
+    scenarios = {name: validate_scenario(name, value) for name, value in scenarios.items()}
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = SCENARIOS.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(scenarios, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(SCENARIOS)
+
+
+def validate_scenario(name, value):
+    if not isinstance(value, dict):
+        raise ValueError("scenario must be a JSON object")
+    if not isinstance(value.get("name", name), str) or value.get("name", name) != name:
+        raise ValueError("scenario name must match its registry key")
+    distro = value.get("distro", os.environ.get("WSL_DISTRO_NAME", "Debian"))
+    tabs = value.get("tabs")
+    if not isinstance(distro, str) or not distro.strip():
+        raise ValueError("distro must be a non-empty string")
+    if not isinstance(tabs, list):
+        raise ValueError("tabs must be a list")
+    normalized_tabs = []
+    for index, tab in enumerate(tabs, 1):
+        if not isinstance(tab, dict):
+            raise ValueError(f"tab {index} must be an object")
+        for field in ("title", "project"):
+            if not isinstance(tab.get(field), str) or not tab[field].strip():
+                raise ValueError(f"tab {index} requires a non-empty {field}")
+        if "cmds" in tab:
+            cmds = tab["cmds"]
+            if not isinstance(cmds, list) or not all(isinstance(command, str) for command in cmds):
+                raise ValueError(f"tab {index} cmds must be a list of strings")
+        elif isinstance(tab.get("cmd"), str):
+            legacy = tab["cmd"]
+            cmds = [legacy] if legacy else []
+        else:
+            cmds = []
+        if "keep_open" in tab and not isinstance(tab["keep_open"], bool):
+            raise ValueError(f"tab {index} keep_open must be true or false")
+        normalized_tabs.append({"title": tab["title"], "project": tab["project"],
+                                "cmds": cmds, "keep_open": tab.get("keep_open", False)})
+    return {"name": name, "distro": distro, "tabs": normalized_tabs}
+
+
+def prompt_commands(tab_number, current=None):
+    cmds = []
+    number = 1
+    while True:
+        command = input(f"Tab {tab_number} command {number} (empty to finish): ")
+        if not command:
+            break
+        cmds.append(command)
+        number += 1
+    return cmds
+
+
+def parse_tab_options(options, allow_index=False):
+    parsed = {"cmds": []}
+    seen_cmd = False
+    index = 0
+    while index < len(options):
+        flag = options[index]
+        allowed = ("--title", "--project", "--cmd", "--keep-open")
+        if allow_index:
+            allowed += ("--index",)
+        if flag not in allowed or index + 1 >= len(options):
+            raise ValueError(f"invalid or incomplete option: {flag}")
+        value = options[index + 1]
+        if flag == "--cmd":
+            parsed["cmds"].append(value)
+            seen_cmd = True
+        elif flag == "--keep-open":
+            if value.lower() not in ("true", "false"):
+                raise ValueError("--keep-open must be true or false")
+            parsed["keep_open"] = value.lower() == "true"
+        elif flag == "--index":
+            try:
+                parsed["index"] = int(value)
+            except ValueError as exc:
+                raise ValueError("--index must be a positive integer") from exc
+        else:
+            parsed[flag[2:].replace("-", "_")] = value
+        index += 2
+    parsed["cmds_provided"] = seen_cmd
+    return parsed
+
+
+def scenario_tab_command(args, scenarios):
+    if len(args) < 4:
+        print("bit: usage: bit scenario tab <add|set|rm|mv> <scenario> ...", file=sys.stderr)
+        return 2
+    action, name = args[2], args[3]
+    if name not in scenarios:
+        print(f"bit: scenario not found: {name}", file=sys.stderr)
+        return 1
+    try:
+        scenario = validate_scenario(name, scenarios[name])
+    except ValueError as exc:
+        print(f"bit: invalid scenario: {exc}", file=sys.stderr)
+        return 1
+    tabs = scenario["tabs"]
+    try:
+        if action == "add":
+            options = parse_tab_options(args[4:], allow_index=True)
+            tab_number = len(tabs) + 1
+            title = options.get("title") or input(f"Tab {tab_number} title: ").strip()
+            project = options.get("project") or input(f"Tab {tab_number} project key or directory: ").strip()
+            cmds = options["cmds"] if options["cmds_provided"] else prompt_commands(tab_number)
+            keep = options.get("keep_open")
+            if keep is None:
+                keep = input("Keep tab open after commands? [y/N]: ").strip().lower() in ("y", "yes")
+            tab = {"title": title or f"Tab {tab_number}", "project": project,
+                   "cmds": cmds, "keep_open": keep}
+            validate_scenario(name, {**scenario, "tabs": [tab]})
+            position = options.get("index", len(tabs) + 1)
+            if not 1 <= position <= len(tabs) + 1:
+                raise ValueError("--index must be between 1 and the new tab count")
+            tabs.insert(position - 1, tab)
+        elif action == "set":
+            if len(args) < 5:
+                raise ValueError("usage: bit scenario tab set <scenario> <index> [options]")
+            position = int(args[4])
+            if not 1 <= position <= len(tabs):
+                raise ValueError("tab index out of range")
+            options = parse_tab_options(args[5:])
+            tab = tabs[position - 1]
+            for field in ("title", "project", "keep_open"):
+                if field in options:
+                    tab[field] = options[field]
+            if options["cmds_provided"]:
+                tab["cmds"] = options["cmds"]
+            validate_scenario(name, scenario)
+        elif action == "rm":
+            if len(args) != 5:
+                raise ValueError("usage: bit scenario tab rm <scenario> <index>")
+            position = int(args[4])
+            if not 1 <= position <= len(tabs):
+                raise ValueError("tab index out of range")
+            tabs.pop(position - 1)
+        elif action == "mv":
+            if len(args) != 6:
+                raise ValueError("usage: bit scenario tab mv <scenario> <from_index> <to_index>")
+            source, target = int(args[4]), int(args[5])
+            if not (1 <= source <= len(tabs) and 1 <= target <= len(tabs)):
+                raise ValueError("tab index out of range")
+            tab = tabs.pop(source - 1)
+            tabs.insert(target - 1, tab)
+        else:
+            raise ValueError(f"unknown tab command: {action}")
+        scenarios[name] = scenario
+        save_scenarios(scenarios)
+        print(f"Updated scenario: {name}")
+        return 0
+    except (ValueError, IndexError) as exc:
+        print(f"bit: {exc}", file=sys.stderr)
+        return 2
+
+
+def is_wsl():
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        return "microsoft" in Path("/proc/version").read_text(errors="ignore").lower()
+    except OSError:
+        return False
+
+
+def scenario_commands(scenario, projects):
+    commands = []
+    core_path = str(Path(__file__).resolve())
+    for index, tab in enumerate(scenario["tabs"]):
+        project = tab["project"]
+        path = Path(projects[project]).expanduser() if project in projects else Path(project).expanduser()
+        path = path.resolve()
+        if not path.is_dir():
+            raise ValueError(f"project directory does not exist: {path}")
+        tab_runner = " ".join(shlex.quote(part) for part in
+                              (core_path, "scenario", "_tab", scenario["name"], str(index)))
+        args = ["new-tab", "--title", tab["title"], "wsl.exe", "-d", scenario["distro"],
+                "--cd", str(path), "--", "bash", "-lic", tab_runner]
+        if commands:
+            commands.append(";")
+        commands.extend(args)
+    return commands
+
+
+def powershell_shortcut_script(destination, windows_args, windows_icon):
+    destination_b64 = base64.b64encode(destination.encode("utf-8")).decode("ascii")
+    return ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut(" +
+            "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" +
+            destination_b64 + "')));" +
+            "$s.TargetPath='wt.exe';$s.Arguments='" + windows_args.replace("'", "''") + "';" +
+            "$s.IconLocation='" + windows_icon.replace("'", "''") + "';$s.Save()")
+
+
+def run_scenario(scenario, projects):
+    if not is_wsl():
+        print("bit: scenario run is available only in WSL", file=sys.stderr)
+        return 1
+    wt = shutil.which("wt.exe")
+    if not wt:
+        print("bit: wt.exe not found", file=sys.stderr)
+        return 127
+    try:
+        args = scenario_commands(scenario, projects)
+    except (KeyError, OSError, ValueError) as exc:
+        print(f"bit: could not resolve scenario project: {exc}", file=sys.stderr)
+        return 1
+    try:
+        return subprocess.run([wt] + args).returncode
+    except OSError as exc:
+        print(f"bit: could not start Windows Terminal: {exc}", file=sys.stderr)
+        return 1
+
+
+def create_scenario_link(name, scenario, projects, options):
+    if not is_wsl():
+        print("bit: scenario link is available only in WSL", file=sys.stderr)
+        return 1
+    output_dir = None
+    if options:
+        if len(options) != 2 or options[0] != "--out":
+            print("bit: usage: bit scenario link <name> [--out <dir>]", file=sys.stderr)
+            return 2
+        output_dir = Path(options[1]).expanduser()
+        output_dir.mkdir(parents=True, exist_ok=True)
+    powershell = shutil.which("powershell.exe")
+    wslpath = shutil.which("wslpath")
+    if not powershell or not wslpath:
+        print("bit: powershell.exe or wslpath not found", file=sys.stderr)
+        return 127
+    try:
+        args = scenario_commands(scenario, projects)
+    except (KeyError, OSError, ValueError) as exc:
+        print(f"bit: could not resolve scenario project: {exc}", file=sys.stderr)
+        return 1
+    icon = ROOT / "win" / "bit.ico"
+    if not icon.is_file():
+        print(f"bit: scenario icon not found: {icon}", file=sys.stderr)
+        return 1
+    try:
+        if output_dir is None:
+            desktop = subprocess.check_output(
+                [powershell, "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
+                universal_newlines=True).strip()
+            if not desktop:
+                raise ValueError("Windows Desktop path is empty")
+            destination = ntpath.join(desktop, f"{name}.lnk")
+        else:
+            windows_dir = subprocess.check_output([wslpath, "-w", str(output_dir.resolve())], universal_newlines=True).strip()
+            destination = ntpath.join(windows_dir, f"{name}.lnk")
+        windows_icon = subprocess.check_output([wslpath, "-w", str(icon)], universal_newlines=True).strip()
+        windows_args = subprocess.list2cmdline(args)
+        ps = powershell_shortcut_script(destination, windows_args, windows_icon)
+        encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+        subprocess.run([powershell, "-NoProfile", "-EncodedCommand", encoded], check=True)
+        print(f"Created shortcut: {destination}")
+        return 0
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        print(f"bit: could not create shortcut: {exc}", file=sys.stderr)
+        return 1
+
+
+def edit_scenario_json(name, initial):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    editor = shlex.split(os.environ.get("EDITOR", "nano"))
+    if not editor:
+        editor = ["nano"]
+    fd, temp_name = tempfile.mkstemp(prefix="bit-scenario-", suffix=".json", dir=str(CACHE))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(initial, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        result = subprocess.run(editor + [temp_name])
+        if result.returncode:
+            print("bit: editor exited without saving scenario", file=sys.stderr)
+            return 1
+        try:
+            edited = json.loads(Path(temp_name).read_text(encoding="utf-8"))
+            return validate_scenario(name, edited)
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            print(f"bit: invalid scenario; not saved: {exc}", file=sys.stderr)
+            return None
+    finally:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+
+
+def show_tabs(scenario):
+    for index, tab in enumerate(scenario["tabs"], 1):
+        print(f"  {index}. {tab['title']} — {tab['project']}")
+        for command_index, command in enumerate(tab["cmds"], 1):
+            print(f"     {command_index}) {command}")
+
+
+def interactive_tab(scenario, number, current=None):
+    current = current or {}
+    title = input(f"Tab {number} title [{current.get('title', '')}]: ").strip()
+    project = input(f"Tab {number} project key or directory [{current.get('project', '')}]: ").strip()
+    if current:
+        replace = input("Replace commands? [y/N]: ").strip().lower() in ("y", "yes")
+        cmds = prompt_commands(number) if replace else list(current["cmds"])
+        keep_prompt = input(f"Keep tab open? [{'Y/n' if current['keep_open'] else 'y/N'}]: ").strip().lower()
+        keep_open = current["keep_open"] if not keep_prompt else keep_prompt in ("y", "yes")
+    else:
+        cmds = prompt_commands(number)
+        keep_open = input("Keep tab open after commands? [y/N]: ").strip().lower() in ("y", "yes")
+    return {"title": title or current.get("title") or f"Tab {number}",
+            "project": project or current.get("project", ""),
+            "cmds": cmds, "keep_open": keep_open}
+
+
+def edit_scenario(name, initial):
+    scenario = validate_scenario(name, initial)
+    while True:
+        print(f"\nScenario: {name}")
+        show_tabs(scenario)
+        choice = input("[a] Add tab, [e] Edit tab, [d] Delete tab, [m] Move tab, [j] Raw JSON, [q] Save & exit: ").strip().lower()
+        if choice == "q":
+            scenarios = load_scenarios()
+            if scenarios is None:
+                return 1
+            scenarios[name] = scenario
+            try:
+                scenario = validate_scenario(name, scenario)
+                save_scenarios(scenarios)
+            except ValueError as exc:
+                print(f"bit: scenario not saved: {exc}", file=sys.stderr)
+                continue
+            print(f"Saved scenario: {name}")
+            return 0
+        if choice == "a":
+            scenario["tabs"].append(interactive_tab(scenario, len(scenario["tabs"]) + 1))
+        elif choice in ("e", "d"):
+            try:
+                index = int(input("Tab number: ").strip())
+                if index < 1 or index > len(scenario["tabs"]):
+                    raise ValueError
+            except ValueError:
+                print("bit: invalid tab number", file=sys.stderr)
+                continue
+            if choice == "d":
+                scenario["tabs"].pop(index - 1)
+            else:
+                scenario["tabs"][index - 1] = interactive_tab(
+                    scenario, index, scenario["tabs"][index - 1])
+        elif choice == "m":
+            try:
+                source = int(input("Move tab number: ").strip())
+                target = int(input("New tab number: ").strip())
+                if not (1 <= source <= len(scenario["tabs"]) and 1 <= target <= len(scenario["tabs"])):
+                    raise ValueError
+            except ValueError:
+                print("bit: invalid tab number", file=sys.stderr)
+                continue
+            tab = scenario["tabs"].pop(source - 1)
+            scenario["tabs"].insert(target - 1, tab)
+        elif choice == "j":
+            edited = edit_scenario_json(name, scenario)
+            if edited is not None:
+                scenario = edited
+        else:
+            print("Choose a, e, d, m, j, or q.")
+
+
+def scenario_command(args, projects):
+    if len(args) < 2:
+        print("bit: usage: bit scenario <create|edit|list|show|run|link|rm|clone|tab> ...", file=sys.stderr)
+        return 2
+    action = args[1]
+    if action in ("help", "-h", "--help"):
+        print_scenario_help()
+        return 0
+    if action == "tab" and len(args) >= 3 and args[2] in ("help", "-h", "--help"):
+        print_scenario_tab_help()
+        return 0
+    scenarios = load_scenarios()
+    if scenarios is None:
+        return 1
+    if action == "_tab":
+        if len(args) != 4:
+            print("bit: invalid internal scenario tab arguments", file=sys.stderr)
+            return 2
+        return run_scenario_tab(args[2], args[3], scenarios, projects)
+    if action == "tab":
+        return scenario_tab_command(args, scenarios)
+    if action == "clone":
+        if len(args) != 4:
+            print("bit: usage: bit scenario clone <source> <target>", file=sys.stderr)
+            return 2
+        source, target = args[2:]
+        if source not in scenarios:
+            print(f"bit: scenario not found: {source}", file=sys.stderr)
+            return 1
+        if target in scenarios:
+            print(f"bit: scenario already exists: {target}", file=sys.stderr)
+            return 1
+        try:
+            duplicate = validate_scenario(source, copy.deepcopy(scenarios[source]))
+        except ValueError as exc:
+            print(f"bit: invalid scenario: {exc}", file=sys.stderr)
+            return 1
+        duplicate["name"] = target
+        scenarios[target] = duplicate
+        save_scenarios(scenarios)
+        print(f"Cloned scenario: {source} -> {target}")
+        return 0
+    if action == "list":
+        if len(args) != 2:
+            return 2
+        rows = [(name, len(value.get("tabs", [])) if isinstance(value, dict) else 0)
+                for name, value in sorted(scenarios.items())]
+        if not rows:
+            print("No scenarios configured")
+            return 0
+        width = max(len("name"), max(len(row[0]) for row in rows))
+        print(f"{'name':<{width}}  tabs")
+        for name, count in rows:
+            print(f"{name:<{width}}  {count}")
+        return 0
+    if action == "create":
+        if len(args) not in (3, 4) or (len(args) == 4 and args[3] != "--template"):
+            print("bit: usage: bit scenario create <name> [--template]", file=sys.stderr)
+            return 2
+        name = args[2]
+        if name in scenarios:
+            print(f"bit: scenario already exists: {name}", file=sys.stderr)
+            return 1
+        if len(args) == 4:
+            starter = {"name": name, "distro": os.environ.get("WSL_DISTRO_NAME", "Debian"),
+                       "tabs": [{"title": "Project", "project": "project-or-path",
+                                 "cmds": [], "keep_open": True}]}
+            scenario = edit_scenario_json(name, starter)
+            if scenario is None:
+                return 1
+            scenarios[name] = scenario
+            save_scenarios(scenarios)
+            print(f"Created scenario: {name}")
+            return 0
+        try:
+            count = int(input("Number of tabs: ").strip())
+            if count < 1:
+                raise ValueError
+        except (ValueError, EOFError):
+            print("bit: tab count must be a positive integer", file=sys.stderr)
+            return 2
+        tabs = []
+        for index in range(1, count + 1):
+            title = input(f"Tab {index} title: ").strip() or f"Tab {index}"
+            project = input(f"Tab {index} project key or directory: ").strip()
+            commands = prompt_commands(index)
+            keep = input(f"Keep tab open after command? [y/N]: ").strip().lower() in ("y", "yes")
+            tabs.append({"title": title, "project": project, "cmds": commands, "keep_open": keep})
+        distro = os.environ.get("WSL_DISTRO_NAME", "Debian")
+        try:
+            scenario = validate_scenario(name, {"name": name, "distro": distro, "tabs": tabs})
+        except ValueError as exc:
+            print(f"bit: invalid scenario: {exc}", file=sys.stderr)
+            return 2
+        scenarios[name] = scenario
+        save_scenarios(scenarios)
+        print(f"Created scenario: {name}")
+        return 0
+    if action == "edit":
+        if len(args) != 3 or args[2] not in scenarios:
+            print("bit: scenario not found or usage: bit scenario edit <name>", file=sys.stderr)
+            return 1
+        try:
+            initial = validate_scenario(args[2], scenarios[args[2]])
+        except ValueError as exc:
+            print(f"bit: invalid stored scenario: {exc}", file=sys.stderr)
+            return 1
+        return edit_scenario(args[2], initial)
+    if action == "show":
+        if len(args) != 3 or args[2] not in scenarios:
+            print("bit: scenario not found or usage: bit scenario show <name>", file=sys.stderr)
+            return 1
+        try:
+            scenario = validate_scenario(args[2], scenarios[args[2]])
+        except ValueError as exc:
+            print(f"bit: invalid scenario: {exc}", file=sys.stderr)
+            return 1
+        print(f"Scenario: {scenario['name']} ({scenario['distro']})")
+        for index, tab in enumerate(scenario["tabs"], 1):
+            print(f"\n{index}. {tab['title']} — {tab['project']}")
+            print(f"   Keep open: {'yes' if tab['keep_open'] else 'no'}")
+            if not tab["cmds"]:
+                print("   Commands: (none)")
+            for command_index, command in enumerate(tab["cmds"], 1):
+                print(f"   {command_index}) {command}")
+        return 0
+    if action == "rm":
+        if len(args) != 3:
+            print("bit: usage: bit scenario rm <name>", file=sys.stderr)
+            return 2
+        if args[2] not in scenarios:
+            print(f"bit: scenario not found: {args[2]}", file=sys.stderr)
+            return 1
+        del scenarios[args[2]]
+        save_scenarios(scenarios)
+        print(f"Removed scenario: {args[2]}")
+        return 0
+    if action in ("run", "link"):
+        if len(args) < 3:
+            print(f"bit: usage: bit scenario {action} <name>" + (" [--out <dir>]" if action == "link" else ""), file=sys.stderr)
+            return 2
+        name = args[2]
+        try:
+            scenario = validate_scenario(name, scenarios[name])
+        except (KeyError, ValueError) as exc:
+            print(f"bit: scenario not found or invalid: {exc}", file=sys.stderr)
+            return 1
+        if action == "link":
+            return create_scenario_link(name, scenario, projects, args[3:])
+        if len(args) == 4 and args[3] == "--dry-run":
+            try:
+                print(" ".join(shlex.quote(part) for part in scenario_commands(scenario, projects)))
+                return 0
+            except (KeyError, OSError, ValueError) as exc:
+                print(f"bit: could not resolve scenario project: {exc}", file=sys.stderr)
+                return 1
+        if len(args) != 3:
+            return 2
+        return run_scenario(scenario, projects)
+    print(f"bit: unknown scenario command: {action}", file=sys.stderr)
+    return 2
+
+
+def run_scenario_tab(name, index, scenarios, projects):
+    try:
+        tab_index = int(index)
+        if tab_index < 0:
+            raise ValueError("tab index must be non-negative")
+        scenario = validate_scenario(name, scenarios[name])
+        tab = scenario["tabs"][tab_index]
+        project = tab["project"]
+        path = Path(projects[project]).expanduser() if project in projects else Path(project).expanduser()
+        path = path.resolve()
+        if not path.is_dir():
+            raise ValueError(f"project directory does not exist: {path}")
+    except (KeyError, IndexError, ValueError, OSError) as exc:
+        print(f"bit: could not load scenario tab: {exc}", file=sys.stderr)
+        return 1
+
+    os.chdir(path)
+    print(f"\033[1;34m[bit:{name}/{tab['title']}]\033[0m {path}", flush=True)
+    result = 0
+    for command in tab["cmds"]:
+        sys.stdout.flush()
+        print(f"\033[1;32m$\033[0m {command}", flush=True)
+        result = subprocess.run(command, shell=True, executable="/bin/bash").returncode
+        if result:
+            print(f"\033[1;31m[bit] Command exited with code {result}\033[0m", flush=True)
+            break
+    if tab.get("keep_open", False):
+        os.execvp("bash", ["bash", "-li"])
+    return result
+
+
+def save_projects(projects):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = PROJECTS.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(projects, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(PROJECTS)
+
+
+def _main(args):
+    if args == ["__update_check__"]:
+        background_update_check()
+        return 0
+    if not args or args[0] in ("help", "-h", "--help"):
+        print_help()
+        return 0
+    if args[0] in ("-v", "--version", "version"):
+        print(f"bit {VERSION}")
+        return 0
+    if args[0] == "__complete__":
+        return complete(args)
+    if args[0] not in ("__path__", "__names__", "__complete__", "__update_check__") and "--json" not in args:
+        notify_update()
+    command = args[0]
+    if command in ("update", "upgrade"):
+        return update_command()
+    if command == "uninstall":
+        options = args[1:]
+        if any(option not in ("--purge", "--yes", "-y") for option in options):
+            print("bit: usage: bit uninstall [--purge] [--yes]", file=sys.stderr)
+            return 2
+        print("bit: removing Bash and Windows integrations...", flush=True)
+        result = subprocess.run([str(ROOT / "uninstall.sh")] + options).returncode
+        if result == 0:
+            print("bit: uninstall complete. Run 'exec bash' or restart your terminal to unload bit.")
+        return result
+    if command == "scenario" and len(args) > 1 and args[1] in ("help", "-h", "--help"):
+        return scenario_command(args, {})
+    if command == "scenario" and len(args) > 2 and args[1] == "tab" and args[2] in ("help", "-h", "--help"):
+        return scenario_command(args, {})
+    projects = load_projects()
+    if projects is None:
+        return 1
+    if command == "scenario":
+        return scenario_command(args, projects)
+    if command == "reg":
+        if len(args) not in (2, 3):
+            print_help()
+            return 2
+        name = args[1]
+        path = Path(args[2] if len(args) == 3 else os.getcwd()).expanduser().resolve()
+        if not name or name in (".", ".."):
+            print("bit: invalid project name", file=sys.stderr)
+            return 2
+        projects[name] = str(path)
+        save_projects(projects)
+        print(f"Registered {name}: {path}")
+        return 0
+    if command == "rm":
+        if len(args) != 2:
+            print_help()
+            return 2
+        if args[1] not in projects:
+            print(f"bit: project not found: {args[1]}", file=sys.stderr)
+            return 1
+        del projects[args[1]]
+        save_projects(projects)
+        print(f"Removed project: {args[1]}")
+        return 0
+    if command == "mv":
+        if len(args) != 3:
+            print("bit: usage: bit mv <old_name> <new_name>", file=sys.stderr)
+            return 2
+        old_name, new_name = args[1:]
+        if old_name not in projects:
+            print(f"bit: project not found: {old_name}", file=sys.stderr)
+            return 1
+        if not new_name or new_name in (".", ".."):
+            print("bit: invalid project name", file=sys.stderr)
+            return 2
+        if new_name in projects and new_name != old_name:
+            print(f"bit: project already exists: {new_name}", file=sys.stderr)
+            return 1
+        projects[new_name] = projects.pop(old_name)
+        save_projects(projects)
+        print(f"Renamed project: {old_name} -> {new_name}")
+        return 0
+    if command in ("list", "ls"):
+        as_json = len(args) == 2 and args[1] == "--json"
+        if len(args) > 1 and not as_json:
+            print("bit: usage: bit list [--json]", file=sys.stderr)
+            return 2
+        if as_json:
+            rows = [{"name": name, "path": path,
+                     "status": "available" if Path(path).is_dir() else "missing"}
+                    for name, path in sorted(projects.items())]
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+            return 0
+        if not projects:
+            print("No projects registered")
+            return 0
+        rows = [(name, path, "available" if Path(path).is_dir() else "missing")
+                for name, path in sorted(projects.items())]
+        widths = [max(len(header), max(len(row[i]) for row in rows))
+                  for i, header in enumerate(("name", "path", "status"))]
+        print(f"{'name':<{widths[0]}}  {'path':<{widths[1]}}  status")
+        for row in rows:
+            print(f"{row[0]:<{widths[0]}}  {row[1]:<{widths[1]}}  {row[2]}")
+        return 0
+    if command == "history":
+        try:
+            lines = HISTORY.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            lines = []
+        for line in lines[-20:]:
+            print(line)
+        return 0
+    if command in ("rerun", "last"):
+        if len(args) != 1:
+            print("bit: usage: bit rerun", file=sys.stderr)
+            return 2
+        try:
+            history_lines = HISTORY.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            history_lines = []
+        entry = None
+        for line in reversed(history_lines):
+            try:
+                candidate = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict) and isinstance(candidate.get("command"), list):
+                entry = candidate
+                break
+        if not entry:
+            print("bit: no command in history", file=sys.stderr)
+            return 1
+        project = entry.get("project")
+        cmd = entry["command"]
+        cwd = Path(projects.get(project, ""))
+        if not cmd or not cwd.is_dir():
+            print("bit: most recent command has no available project directory", file=sys.stderr)
+            return 1
+        print(f"Running in {project}: {' '.join(str(part) for part in cmd)}")
+        try:
+            return subprocess.run(cmd, cwd=str(cwd)).returncode
+        except FileNotFoundError:
+            print(f"bit: command not found: {cmd[0]}", file=sys.stderr)
+            return 127
+        except OSError as exc:
+            print(f"bit: could not run command: {exc}", file=sys.stderr)
+            return 126
+    if command == "open":
+        if len(args) not in (2, 3) or (len(args) == 3 and args[2] != "--code"):
+            print("bit: usage: bit open <project> [--code]", file=sys.stderr)
+            return 2
+        name = args[1]
+        if name not in projects:
+            print(f"bit: project not found: {name}", file=sys.stderr)
+            return 1
+        path = Path(projects[name])
+        if not path.is_dir():
+            print(f"bit: project directory does not exist: {path}", file=sys.stderr)
+            return 1
+        if not (os.environ.get("WSL_DISTRO_NAME") or Path("/proc/version").exists() and
+                "microsoft" in Path("/proc/version").read_text(errors="ignore").lower()):
+            print("bit: open is available only in WSL", file=sys.stderr)
+            return 1
+        try:
+            if len(args) == 3:
+                code = shutil.which("code")
+                if not code:
+                    print("bit: VS Code command not found in WSL", file=sys.stderr)
+                    return 127
+                return subprocess.run([code, str(path)]).returncode
+            wslpath = shutil.which("wslpath")
+            explorer = shutil.which("explorer.exe")
+            if not wslpath or not explorer:
+                print("bit: wslpath or explorer.exe not found", file=sys.stderr)
+                return 127
+            windows_path = subprocess.check_output([wslpath, "-w", str(path)], text=True).strip()
+            return subprocess.run([explorer, windows_path]).returncode
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"bit: could not open project: {exc}", file=sys.stderr)
+            return 1
+    if command == "__path__":
+        if len(args) != 2 or args[1] not in projects:
+            return 1
+        print(projects[args[1]])
+        return 0
+    if command == "__names__":
+        print("\n".join(sorted(projects)))
+        return 0
+
+    name = command
+    if name not in projects:
+        print(f"bit: unknown command or project: {name}", file=sys.stderr)
+        print_help()
+        return 2
+    if len(args) < 2:
+        print_help()
+        return 2
+    cwd = Path(projects[name])
+    if not cwd.is_dir():
+        print(f"bit: project directory does not exist: {cwd}", file=sys.stderr)
+        return 1
+    CACHE.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    with HISTORY.open("a", encoding="utf-8") as history:
+        history.write(json.dumps({"time": stamp, "project": name, "command": args[1:]}, ensure_ascii=False) + "\n")
+    try:
+        return subprocess.run(args[1:], cwd=str(cwd)).returncode
+    except FileNotFoundError:
+        print(f"bit: command not found: {args[1]}", file=sys.stderr)
+        return 127
+    except OSError as exc:
+        print(f"bit: could not run command: {exc}", file=sys.stderr)
+        return 126
+
+
+def main(args):
+    try:
+        return _main(args)
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)
