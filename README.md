@@ -42,6 +42,7 @@ git clone https://github.com/Kblv37/bit.git
 cd bit
 ./install.sh                 # Bash integration
 ./install.sh --with-win-menu # Also add the WSL Explorer menu
+./install.sh --no-win-menu   # Explicitly skip the WSL Explorer menu
 source ~/.bashrc
 bit help
 ```

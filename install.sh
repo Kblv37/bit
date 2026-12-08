@@ -36,10 +36,25 @@ is_wsl=false
 if grep -qi microsoft /proc/version 2>/dev/null || command -v powershell.exe >/dev/null 2>&1; then is_wsl=true; fi
 if $is_wsl; then
     with_menu=false
-    for arg in "$@"; do [[ "$arg" == "--with-win-menu" ]] && with_menu=true; done
-    if ! $with_menu && [[ -t 0 ]]; then
-        read -r -p "Install the Windows context menu? [y/N] " answer
-        [[ "$answer" =~ ^[Yy]$ ]] && with_menu=true
+    no_menu=false
+    for arg in "$@"; do
+        case "$arg" in
+            --with-win-menu) with_menu=true ;;
+            --no-win-menu) no_menu=true ;;
+        esac
+    done
+    if ! $with_menu && ! $no_menu; then
+        reg_key='HKCU\Software\Classes\Directory\shell\OpenWSL_bit'
+        reg_present=false
+        if command -v reg.exe >/dev/null 2>&1 && reg.exe query "$reg_key" >/dev/null 2>&1; then
+            reg_present=true
+        fi
+        if $reg_present; then
+            with_menu=true
+        elif [[ -t 0 ]]; then
+            read -r -p "Install the Windows context menu? [y/N] " answer
+            [[ "$answer" =~ ^[Yy]$ ]] && with_menu=true
+        fi
     fi
     if $with_menu; then
         distro="${WSL_DISTRO_NAME:-}"
