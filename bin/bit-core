@@ -24,7 +24,23 @@ UPDATE_STATE = CACHE / "update_check.json"
 REPO_URL = "https://github.com/Kblv37/bit.git"
 RELEASES_API = "https://api.github.com/repos/Kblv37/bit/releases/latest"
 TAGS_API = "https://api.github.com/repos/Kblv37/bit/tags"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
+
+try:
+    sys.stdin.reconfigure(errors="replace")
+except (AttributeError, OSError, ValueError):
+    pass
+try:
+    sys.stdout.reconfigure(errors="replace")
+except (AttributeError, OSError, ValueError):
+    pass
+
+def safe_input(prompt=""):
+    try:
+        return input(prompt)
+    except UnicodeDecodeError:
+        print("", file=sys.stderr)
+        return ""
 
 
 def print_help():
@@ -253,11 +269,11 @@ def complete(args):
                 tabs = data.get(prior[3], {}).get("tabs", [])
                 candidates = [str(index) for index in range(1, len(tabs) + 1)]
                 if prior[2] == "set":
-                    candidates += ["--title", "--project", "--cmd", "--keep-open"]
+                    candidates += ["--title", "--project", "--cmd", "--keep-open", "--exit-dir"]
             except (FileNotFoundError, json.JSONDecodeError, OSError, AttributeError):
                 candidates = []
         elif len(prior) == 4 and prior[1] == "tab" and prior[2] == "add":
-            candidates = ["--title", "--project", "--cmd", "--keep-open", "--index"]
+            candidates = ["--title", "--project", "--cmd", "--keep-open", "--exit-dir", "--index"]
         elif len(prior) == 5 and prior[1:3] == ["tab", "mv"]:
             try:
                 data = json.loads((CACHE / "scenarios.json").read_text(encoding="utf-8"))
@@ -266,7 +282,7 @@ def complete(args):
             except (FileNotFoundError, json.JSONDecodeError, OSError, AttributeError):
                 candidates = []
         elif len(prior) >= 5 and prior[1:3] == ["tab", "set"]:
-            candidates = ["--title", "--project", "--cmd", "--keep-open"]
+            candidates = ["--title", "--project", "--cmd", "--keep-open", "--exit-dir"]
     for candidate in candidates:
         if candidate.startswith(current):
             print(candidate)
@@ -328,16 +344,21 @@ def validate_scenario(name, value):
             cmds = []
         if "keep_open" in tab and not isinstance(tab["keep_open"], bool):
             raise ValueError(f"tab {index} keep_open must be true or false")
+        exit_dir = tab.get("exit_dir", value.get("exit_dir", "tab"))
+        if not isinstance(exit_dir, str) or not exit_dir:
+            raise ValueError(f"tab {index} exit_dir must be a non-empty string")
         normalized_tabs.append({"title": tab["title"], "project": tab["project"],
-                                "cmds": cmds, "keep_open": tab.get("keep_open", False)})
-    return {"name": name, "distro": distro, "tabs": normalized_tabs}
+                                "cmds": cmds, "keep_open": tab.get("keep_open", False),
+                                "exit_dir": exit_dir})
+    return {"name": name, "distro": distro, "tabs": normalized_tabs,
+            "exit_dir": value.get("exit_dir", "tab")}
 
 
 def prompt_commands(tab_number, current=None):
     cmds = []
     number = 1
     while True:
-        command = input(f"Tab {tab_number} command {number} (empty to finish): ")
+        command = safe_input(f"Tab {tab_number} command {number} (empty to finish): ")
         if not command:
             break
         cmds.append(command)
@@ -351,7 +372,7 @@ def parse_tab_options(options, allow_index=False):
     index = 0
     while index < len(options):
         flag = options[index]
-        allowed = ("--title", "--project", "--cmd", "--keep-open")
+        allowed = ("--title", "--project", "--cmd", "--keep-open", "--exit-dir")
         if allow_index:
             allowed += ("--index",)
         if flag not in allowed or index + 1 >= len(options):
@@ -394,14 +415,14 @@ def scenario_tab_command(args, scenarios):
         if action == "add":
             options = parse_tab_options(args[4:], allow_index=True)
             tab_number = len(tabs) + 1
-            title = options.get("title") or input(f"Tab {tab_number} title: ").strip()
-            project = options.get("project") or input(f"Tab {tab_number} project key or directory: ").strip()
+            title = options.get("title") or safe_input(f"Tab {tab_number} title: ").strip()
+            project = options.get("project") or safe_input(f"Tab {tab_number} project key or directory: ").strip()
             cmds = options["cmds"] if options["cmds_provided"] else prompt_commands(tab_number)
             keep = options.get("keep_open")
             if keep is None:
-                keep = input("Keep tab open after commands? [y/N]: ").strip().lower() in ("y", "yes")
+                keep = safe_input("Keep tab open after commands? [y/N]: ").strip().lower() in ("y", "yes")
             tab = {"title": title or f"Tab {tab_number}", "project": project,
-                   "cmds": cmds, "keep_open": keep}
+                   "cmds": cmds, "keep_open": keep, "exit_dir": options.get("exit_dir", "tab")}
             validate_scenario(name, {**scenario, "tabs": [tab]})
             position = options.get("index", len(tabs) + 1)
             if not 1 <= position <= len(tabs) + 1:
@@ -415,7 +436,7 @@ def scenario_tab_command(args, scenarios):
                 raise ValueError("tab index out of range")
             options = parse_tab_options(args[5:])
             tab = tabs[position - 1]
-            for field in ("title", "project", "keep_open"):
+            for field in ("title", "project", "keep_open", "exit_dir"):
                 if field in options:
                     tab[field] = options[field]
             if options["cmds_provided"]:
@@ -456,19 +477,41 @@ def is_wsl():
         return False
 
 
-def scenario_commands(scenario, projects):
+def resolve_tab_path(value, projects):
+    path = Path(projects[value]).expanduser() if value in projects else Path(value).expanduser()
+    path = path.resolve()
+    if not path.is_dir():
+        raise ValueError(f"directory does not exist: {path}")
+    return path
+
+
+def post_exit_landing(tab, project_path, caller_cwd, projects):
+    choice = tab.get("exit_dir", "tab")
+    if choice == "tab":
+        return project_path
+    if choice in ("caller", "cwd"):
+        return Path(caller_cwd).resolve()
+    return resolve_tab_path(choice, projects)
+
+
+def scenario_commands(scenario, projects, caller_cwd=None):
     commands = []
     core_path = str(Path(__file__).resolve())
+    caller_cwd = caller_cwd or str(Path.cwd().resolve())
     for index, tab in enumerate(scenario["tabs"]):
-        project = tab["project"]
-        path = Path(projects[project]).expanduser() if project in projects else Path(project).expanduser()
-        path = path.resolve()
-        if not path.is_dir():
-            raise ValueError(f"project directory does not exist: {path}")
-        tab_runner = " ".join(shlex.quote(part) for part in
-                              (core_path, "scenario", "_tab", scenario["name"], str(index)))
+        path = resolve_tab_path(tab["project"], projects)
+        landing = post_exit_landing(tab, path, caller_cwd, projects)
+        runner = " ".join(shlex.quote(part) for part in
+                          (core_path, "scenario", "_tab", scenario["name"], str(index)))
+        script = ""
+        if tab.get("keep_open", False):
+            script = "trap ':' INT; "
+        script += runner
+        if tab.get("keep_open", False):
+            script += f"; trap - INT; cd {shlex.quote(str(landing))}; exec bash -i"
+            script = script.replace(";", r"\;")
         args = ["new-tab", "--title", tab["title"], "wsl.exe", "-d", scenario["distro"],
-                "--cd", str(path), "--", "bash", "-lic", tab_runner]
+                "--cd", str(path), "--", "bash", "-lic", script]
         if commands:
             commands.append(";")
         commands.extend(args)
@@ -493,7 +536,8 @@ def run_scenario(scenario, projects):
         print("bit: wt.exe not found", file=sys.stderr)
         return 127
     try:
-        args = scenario_commands(scenario, projects)
+        caller_cwd = str(Path.cwd().resolve())
+        args = scenario_commands(scenario, projects, caller_cwd)
     except (KeyError, OSError, ValueError) as exc:
         print(f"bit: could not resolve scenario project: {exc}", file=sys.stderr)
         return 1
@@ -588,19 +632,23 @@ def show_tabs(scenario):
 
 def interactive_tab(scenario, number, current=None):
     current = current or {}
-    title = input(f"Tab {number} title [{current.get('title', '')}]: ").strip()
-    project = input(f"Tab {number} project key or directory [{current.get('project', '')}]: ").strip()
+    title = safe_input(f"Tab {number} title [{current.get('title', '')}]: ").strip()
+    project = safe_input(f"Tab {number} project key or directory [{current.get('project', '')}]: ").strip()
     if current:
-        replace = input("Replace commands? [y/N]: ").strip().lower() in ("y", "yes")
+        replace = safe_input("Replace commands? [y/N]: ").strip().lower() in ("y", "yes")
         cmds = prompt_commands(number) if replace else list(current["cmds"])
-        keep_prompt = input(f"Keep tab open? [{'Y/n' if current['keep_open'] else 'y/N'}]: ").strip().lower()
+        keep_prompt = safe_input(f"Keep tab open? [{'Y/n' if current['keep_open'] else 'y/N'}]: ").strip().lower()
         keep_open = current["keep_open"] if not keep_prompt else keep_prompt in ("y", "yes")
     else:
         cmds = prompt_commands(number)
-        keep_open = input("Keep tab open after commands? [y/N]: ").strip().lower() in ("y", "yes")
+        keep_open = safe_input("Keep tab open after commands? [y/N]: ").strip().lower() in ("y", "yes")
+    old_exit_dir = current.get("exit_dir", "tab")
+    exit_dir = safe_input(
+        f"Landing directory [tab/caller/path] [{old_exit_dir}]: "
+    ).strip() or old_exit_dir
     return {"title": title or current.get("title") or f"Tab {number}",
             "project": project or current.get("project", ""),
-            "cmds": cmds, "keep_open": keep_open}
+            "cmds": cmds, "keep_open": keep_open, "exit_dir": exit_dir}
 
 
 def edit_scenario(name, initial):
@@ -608,7 +656,7 @@ def edit_scenario(name, initial):
     while True:
         print(f"\nScenario: {name}")
         show_tabs(scenario)
-        choice = input("[a] Add tab, [e] Edit tab, [d] Delete tab, [m] Move tab, [j] Raw JSON, [q] Save & exit: ").strip().lower()
+        choice = safe_input("[a] Add tab, [e] Edit tab, [d] Delete tab, [m] Move tab, [j] Raw JSON, [q] Save & exit: ").strip().lower()
         if choice == "q":
             scenarios = load_scenarios()
             if scenarios is None:
@@ -626,7 +674,7 @@ def edit_scenario(name, initial):
             scenario["tabs"].append(interactive_tab(scenario, len(scenario["tabs"]) + 1))
         elif choice in ("e", "d"):
             try:
-                index = int(input("Tab number: ").strip())
+                index = int(safe_input("Tab number: ").strip())
                 if index < 1 or index > len(scenario["tabs"]):
                     raise ValueError
             except ValueError:
@@ -639,8 +687,8 @@ def edit_scenario(name, initial):
                     scenario, index, scenario["tabs"][index - 1])
         elif choice == "m":
             try:
-                source = int(input("Move tab number: ").strip())
-                target = int(input("New tab number: ").strip())
+                source = int(safe_input("Move tab number: ").strip())
+                target = int(safe_input("New tab number: ").strip())
                 if not (1 <= source <= len(scenario["tabs"]) and 1 <= target <= len(scenario["tabs"])):
                     raise ValueError
             except ValueError:
@@ -731,7 +779,7 @@ def scenario_command(args, projects):
             print(f"Created scenario: {name}")
             return 0
         try:
-            count = int(input("Number of tabs: ").strip())
+            count = int(safe_input("Number of tabs: ").strip())
             if count < 1:
                 raise ValueError
         except (ValueError, EOFError):
@@ -739,10 +787,10 @@ def scenario_command(args, projects):
             return 2
         tabs = []
         for index in range(1, count + 1):
-            title = input(f"Tab {index} title: ").strip() or f"Tab {index}"
-            project = input(f"Tab {index} project key or directory: ").strip()
+            title = safe_input(f"Tab {index} title: ").strip() or f"Tab {index}"
+            project = safe_input(f"Tab {index} project key or directory: ").strip()
             commands = prompt_commands(index)
-            keep = input(f"Keep tab open after command? [y/N]: ").strip().lower() in ("y", "yes")
+            keep = safe_input(f"Keep tab open after command? [y/N]: ").strip().lower() in ("y", "yes")
             tabs.append({"title": title, "project": project, "cmds": commands, "keep_open": keep})
         distro = os.environ.get("WSL_DISTRO_NAME", "Debian")
         try:
@@ -777,6 +825,8 @@ def scenario_command(args, projects):
         for index, tab in enumerate(scenario["tabs"], 1):
             print(f"\n{index}. {tab['title']} — {tab['project']}")
             print(f"   Keep open: {'yes' if tab['keep_open'] else 'no'}")
+            if tab["exit_dir"] != "tab":
+                print(f"   Exit directory: {tab['exit_dir']}")
             if not tab["cmds"]:
                 print("   Commands: (none)")
             for command_index, command in enumerate(tab["cmds"], 1):
@@ -807,7 +857,8 @@ def scenario_command(args, projects):
             return create_scenario_link(name, scenario, projects, args[3:])
         if len(args) == 4 and args[3] == "--dry-run":
             try:
-                print(" ".join(shlex.quote(part) for part in scenario_commands(scenario, projects)))
+                caller_cwd = str(Path.cwd().resolve())
+                print(" ".join(shlex.quote(part) for part in scenario_commands(scenario, projects, caller_cwd)))
                 return 0
             except (KeyError, OSError, ValueError) as exc:
                 print(f"bit: could not resolve scenario project: {exc}", file=sys.stderr)

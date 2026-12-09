@@ -91,6 +91,10 @@ bit scenario rm workday-copy
 
 `scenario edit` offers Add tab, Edit tab, Delete tab, Move tab, Raw JSON, and Save & exit. Interactive creation reads commands one per line and finishes on an empty line.
 
+Choose a tab landing directory with `--exit-dir <tab|caller|path>` when adding or updating a tab. `tab` (the default) keeps the shell in the project directory; `caller` returns to the directory where `scenario run` started; a project alias or explicit path selects another directory. With `keep_open` enabled, Ctrl+C stops the foreground command and leaves the interactive shell open in the selected directory.
+
+Choose a tab landing directory with `--exit-dir <tab|caller|path>` when adding or updating a tab. `tab` (the default) keeps the shell in the project directory; `caller` returns to the directory where `scenario run` started; a project alias or explicit path selects another directory. With `keep_open` enabled, Ctrl+C stops the foreground command and leaves the interactive shell open in the selected directory.
+
 ### Scenario tab management
 
 Tab indices are 1-based. Repeat `--cmd` to add multiple commands. If `tab add` has no `--cmd` options, it prompts for commands until an empty line.
@@ -99,11 +103,11 @@ Tab indices are 1-based. Repeat `--cmd` to add multiple commands. If `tab add` h
 bit scenario tab add workday \
   --title API --project api \
   --cmd 'npm run dev' --cmd 'npm test' \
-  --keep-open true --index 2
+  --keep-open true --exit-dir caller --index 2
 
 bit scenario tab set workday 2 \
   --title 'API checks' --cmd 'npm test' --cmd 'npm run lint' \
-  --keep-open false
+  --keep-open false --exit-dir tab
 
 bit scenario tab mv workday 2 1
 bit scenario tab rm workday 3
