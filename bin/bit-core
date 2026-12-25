@@ -24,7 +24,7 @@ UPDATE_STATE = CACHE / "update_check.json"
 REPO_URL = "https://github.com/Kblv37/bit.git"
 RELEASES_API = "https://api.github.com/repos/Kblv37/bit/releases/latest"
 TAGS_API = "https://api.github.com/repos/Kblv37/bit/tags"
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 try:
     sys.stdin.reconfigure(errors="replace")
