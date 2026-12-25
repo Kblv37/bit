@@ -46,7 +46,7 @@ _bit_complete() {
     COMPREPLY=()
     mapfile -t candidates < <("$_BIT_CORE" __complete__ "${COMP_WORDS[@]:1}" 2>/dev/null)
     if (( COMP_CWORD == 1 && ${#candidates[@]} == 0 )); then
-        candidates=(help version update upgrade uninstall -h --help -v --version)
+        candidates=(help version update upgrade uninstall scenario s -s edit -e -h --help -v --version)
     fi
     for candidate in "${candidates[@]}"; do
         [[ "$candidate" == "$cur"* ]] && COMPREPLY+=("$candidate")
