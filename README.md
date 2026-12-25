@@ -82,14 +82,23 @@ bit scenario list
 bit scenario show workday
 bit scenario edit workday           # Interactive tab menu; choose Raw JSON if needed
 bit scenario run workday --dry-run   # Preview the Windows Terminal arguments
+bit -s list                          # -s / s aliases all scenario subcommands
+bit -s show workday
+bit -s workday --dry-run             # Quick-run a scenario by name
+bit s workday                        # Quick-run alternate spelling
 bit scenario run workday
-bit scenario link workday           # Create workday.lnk on the Windows Desktop
+bit scenario link workday           # Dynamic shortcut; reads current scenario tabs
 bit scenario link workday --out ~/Desktop
+bit scenario link workday --static  # Snapshot shortcut
+bit -e workday                      # Open the interactive editor
+bit edit workday add --title API --project api --cmd 'npm run dev'
 bit scenario clone workday workday-copy
 bit scenario rm workday-copy
 ```
 
 `scenario edit` offers Add tab, Edit tab, Delete tab, Move tab, Raw JSON, and Save & exit. Interactive creation reads commands one per line and finishes on an empty line.
+
+`bit -s` and `bit s` alias `bit scenario` for every subcommand. For quick runs, use `bit -s <name> [--dry-run]`. `bit -e <name>` and `bit edit <name>` open the editor. Add, set, remove, or move tabs inline with `bit -e <name> add|set|rm|mv ...`; these use the same options and 1-based indices as `scenario tab`. Dynamic links invoke `bit scenario run <name>` each time they open, so scenario changes are picked up automatically. Use `--static` to create the snapshot style instead.
 
 Choose a tab landing directory with `--exit-dir <tab|caller|path>` when adding or updating a tab. `tab` (the default) keeps the shell in the project directory; `caller` returns to the directory where `scenario run` started; a project alias or explicit path selects another directory. With `keep_open` enabled, Ctrl+C stops the foreground command and leaves the interactive shell open in the selected directory.
 

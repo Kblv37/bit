@@ -69,7 +69,11 @@ MULTI-TAB WORKSPACE SCENARIOS
   scenario show <name>
   scenario edit <name>
   scenario run <name> [--dry-run]
-  scenario link <name> [--out <dir>]
+  scenario link <name> [--out <dir>] [--static]
+  -s | s <subcommand> ...           Alias for scenario commands
+  -s <name> [--dry-run]             Quick-run a scenario
+  -e <name> | edit <name>          Edit a scenario
+  -e <name> add|set|rm|mv ...      Manage its tabs inline
   scenario clone <source> <target>
   scenario rm <name>
 
@@ -98,11 +102,12 @@ def print_scenario_help():
   scenario show <name>                 Show tabs and numbered commands
   scenario edit <name>                 Open the interactive tab menu
   scenario run <name> [--dry-run]      Launch or preview Windows Terminal tabs
-  scenario link <name> [--out <dir>]   Create a Windows Desktop .lnk shortcut
+  scenario link <name> [--out <dir>] [--static]  Create a dynamic shortcut
   scenario clone <source> <target>     Copy a scenario
   scenario rm <name>                   Remove a scenario
   scenario tab ...                     Manage individual tabs
 
+Use 'bit -s' or 'bit s' for these subcommands; 'bit -s <name>' quick-runs.
 Help: bit scenario tab help""")
 
 
@@ -224,20 +229,38 @@ def complete(args):
     if projects is None:
         return 0
     commands = ["reg", "rm", "mv", "list", "history", "rerun", "last", "open", "update", "upgrade", "uninstall",
-                "scenario", "help", "version", "-h", "--help", "-v", "--version"]
+                "scenario", "s", "-s", "edit", "-e", "help", "version", "-h", "--help", "-v", "--version"]
     words = args[1:]
     current = words[-1] if words else ""
     prior = words[:-1]
     candidates = []
+    scenario_commands = ["create", "list", "show", "edit", "run", "link", "clone", "rm", "tab", "help", "--help", "-h"]
     if not prior:
         candidates = commands + sorted(projects)
+    elif prior[0] in ("s", "-s") and (len(prior) == 1 or prior[1] not in scenario_commands):
+        try:
+            data = json.loads(SCENARIOS.read_text(encoding="utf-8"))
+            names = sorted(data) if isinstance(data, dict) else []
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            names = []
+        candidates = scenario_commands + names
+    elif prior[0] in ("s", "-s"):
+        prior = ["scenario"] + prior[1:]
+        words = ["scenario"] + words[1:]
+    elif prior[0] in ("edit", "-e") and len(prior) == 1:
+        try:
+            data = json.loads(SCENARIOS.read_text(encoding="utf-8"))
+            candidates = sorted(data) if isinstance(data, dict) else []
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            candidates = []
+    elif prior[0] in ("edit", "-e") and len(prior) == 2 and prior[1] in ("add", "set", "rm", "mv"):
+        candidates = []
     elif prior[0] in ("rm", "mv", "open"):
         if prior[0] == "mv" and len(prior) >= 2:
             candidates = []
         elif len(prior) == 1:
             candidates = sorted(projects)
     elif prior[0] == "scenario":
-        scenario_commands = ["create", "edit", "list", "show", "run", "link", "rm", "clone", "tab", "help", "--help", "-h"]
         if len(prior) == 1:
             candidates = scenario_commands
         elif len(prior) == 2 and prior[1] == "tab":
@@ -518,13 +541,14 @@ def scenario_commands(scenario, projects, caller_cwd=None):
     return commands
 
 
-def powershell_shortcut_script(destination, windows_args, windows_icon):
+def powershell_shortcut_script(destination, target_path, windows_args, windows_icon):
     destination_b64 = base64.b64encode(destination.encode("utf-8")).decode("ascii")
     return ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut(" +
             "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" +
             destination_b64 + "')));" +
-            "$s.TargetPath='wt.exe';$s.Arguments='" + windows_args.replace("'", "''") + "';" +
-            "$s.IconLocation='" + windows_icon.replace("'", "''") + "';$s.Save()")
+            "$s.TargetPath='" + target_path.replace("'", "''") + "';" +
+            "$s.Arguments='" + windows_args.replace("'", "''") + "';" +
+            "$s.WindowStyle=7;$s.IconLocation='" + windows_icon.replace("'", "''") + "';$s.Save()")
 
 
 def run_scenario(scenario, projects):
@@ -553,22 +577,31 @@ def create_scenario_link(name, scenario, projects, options):
         print("bit: scenario link is available only in WSL", file=sys.stderr)
         return 1
     output_dir = None
-    if options:
-        if len(options) != 2 or options[0] != "--out":
-            print("bit: usage: bit scenario link <name> [--out <dir>]", file=sys.stderr)
+    static = False
+    index = 0
+    while index < len(options):
+        if options[index] == "--static" and not static:
+            static = True
+            index += 1
+        elif options[index] == "--out" and output_dir is None and index + 1 < len(options):
+            output_dir = Path(options[index + 1]).expanduser()
+            index += 2
+        else:
+            print("bit: usage: bit scenario link <name> [--out <dir>] [--static]", file=sys.stderr)
             return 2
-        output_dir = Path(options[1]).expanduser()
+    if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
     powershell = shutil.which("powershell.exe")
     wslpath = shutil.which("wslpath")
     if not powershell or not wslpath:
         print("bit: powershell.exe or wslpath not found", file=sys.stderr)
         return 127
-    try:
-        args = scenario_commands(scenario, projects)
-    except (KeyError, OSError, ValueError) as exc:
-        print(f"bit: could not resolve scenario project: {exc}", file=sys.stderr)
-        return 1
+    if static:
+        try:
+            args = scenario_commands(scenario, projects)
+        except (KeyError, OSError, ValueError) as exc:
+            print(f"bit: could not resolve scenario project: {exc}", file=sys.stderr)
+            return 1
     icon = ROOT / "win" / "bit.ico"
     if not icon.is_file():
         print(f"bit: scenario icon not found: {icon}", file=sys.stderr)
@@ -585,8 +618,15 @@ def create_scenario_link(name, scenario, projects, options):
             windows_dir = subprocess.check_output([wslpath, "-w", str(output_dir.resolve())], universal_newlines=True).strip()
             destination = ntpath.join(windows_dir, f"{name}.lnk")
         windows_icon = subprocess.check_output([wslpath, "-w", str(icon)], universal_newlines=True).strip()
-        windows_args = subprocess.list2cmdline(args)
-        ps = powershell_shortcut_script(destination, windows_args, windows_icon)
+        if static:
+            target = "wt.exe"
+            windows_args = subprocess.list2cmdline(args)
+        else:
+            target = r"C:\Windows\System32\wsl.exe"
+            core_path = str(Path(__file__).resolve())
+            bash_command = "exec " + shlex.quote(core_path) + " scenario run " + shlex.quote(name)
+            windows_args = subprocess.list2cmdline(["-e", "bash", "-lc", bash_command])
+        ps = powershell_shortcut_script(destination, target, windows_args, windows_icon)
         encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
         subprocess.run([powershell, "-NoProfile", "-EncodedCommand", encoded], check=True)
         print(f"Created shortcut: {destination}")
@@ -920,6 +960,21 @@ def _main(args):
         return 0
     if args[0] == "__complete__":
         return complete(args)
+    if args[0] in ("s", "-s"):
+        if len(args) < 2:
+            args = ["scenario", "list"]
+        elif args[1] in ("create", "list", "show", "edit", "run", "link", "clone", "rm", "tab", "help", "--help", "-h"):
+            args = ["scenario"] + args[1:]
+        else:
+            args = ["scenario", "run", args[1]] + args[2:]
+    elif args[0] in ("edit", "-e"):
+        if len(args) < 2:
+            print("bit: usage: bit -e <name> [add|set|rm|mv ...]", file=sys.stderr)
+            return 2
+        if len(args) > 2 and args[2] in ("add", "set", "rm", "mv"):
+            args = ["scenario", "tab", args[2], args[1]] + args[3:]
+        else:
+            args = ["scenario", "edit", args[1]] + args[2:]
     if args[0] not in ("__path__", "__names__", "__complete__", "__update_check__") and "--json" not in args:
         notify_update()
     command = args[0]
